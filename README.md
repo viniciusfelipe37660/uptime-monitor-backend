@@ -2,6 +2,8 @@
 
 API em NestJS para um serviço de monitoramento de uptime: cadastro de monitores HTTP, checagens agendadas, histórico de incidentes e página pública de status.
 
+**Site:** https://uptime-monitor-frontend-two.vercel.app · **Frontend:** [uptime-monitor-frontend](https://github.com/viniciusfelipe37660/uptime-monitor-frontend) · **Infra:** [uptime-monitor-infra](https://github.com/viniciusfelipe37660/uptime-monitor-infra)
+
 ## Stack
 
 - NestJS 12 + TypeScript
@@ -16,6 +18,13 @@ cp .env.example .env   # preencha DATABASE_URL, JWT_SECRET, CORS_ORIGIN
 npm install
 npx prisma migrate dev
 npm run start:dev
+```
+
+## Testes
+
+```bash
+npm test           # regras das checagens, incidentes e bloqueio de endereços internos
+npm run test:e2e   # API completa com um Postgres temporário, sem Docker
 ```
 
 ## Arquitetura
@@ -33,7 +42,7 @@ npm run start:dev
 - **JWT em cookie httpOnly + Secure + SameSite**, não em `localStorage` (mitiga roubo de token via XSS)
 - **Rate limiting**: `@nestjs/throttler` global (100 req/min) + limite mais restrito (5/min) em `/auth/login` e `/auth/register` contra força bruta
 - **Validação de entrada**: `class-validator` com `whitelist` + `forbidNonWhitelisted` em todos os DTOs (rejeita campos não esperados)
-- **Proteção contra SSRF** (`common/utils/url-safety.ts`): como o worker faz requisições HTTP para URLs cadastradas pelo usuário, toda URL é validada antes de cada checagem — bloqueia protocolos fora de http/https, localhost, IPs loopback/privados/link-local (incluindo `169.254.169.254`, usado por metadados de cloud), e revalida redirecionamentos (máx. 2 hops) antes de segui-los
+- **Proteção contra SSRF** (`common/utils/url-safety.ts`): como o worker faz requisições HTTP para URLs cadastradas pelo usuário, toda URL é validada antes de cada checagem — bloqueia protocolos fora de http/https, localhost, IPs loopback/privados/link-local (incluindo `169.254.169.254`, usado por metadados de cloud), revalida redirecionamentos (máx. 2 hops) antes de segui-los e confere o IP de novo no momento da conexão, contra DNS rebinding
 - **Helmet** para headers HTTP seguros (CSP básico, HSTS, etc.)
 - **CORS restrito** a uma origin explícita (sem wildcard), com `credentials: true`
 - **Autorização por recurso**: todo acesso a projeto/monitor valida o `userId` dono do registro — nunca apenas a existência do ID

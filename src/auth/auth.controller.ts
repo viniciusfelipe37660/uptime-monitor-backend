@@ -43,8 +43,12 @@ export class AuthController {
     @Body() dto: RegisterDto,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const { token, userId, email } = await this.authService.register(dto);
-    res.cookie(COOKIE_NAME, token, this.cookieOptions());
+    const { token, expiresAt, userId, email } = await this.authService.register(dto);
+    // Same lifetime as the token, so the session survives closing the browser
+    res.cookie(COOKIE_NAME, token, {
+      ...this.cookieOptions(),
+      expires: expiresAt,
+    });
     return { userId, email };
   }
 
@@ -55,8 +59,12 @@ export class AuthController {
     @Body() dto: LoginDto,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const { token, userId, email } = await this.authService.login(dto);
-    res.cookie(COOKIE_NAME, token, this.cookieOptions());
+    const { token, expiresAt, userId, email } = await this.authService.login(dto);
+    // Same lifetime as the token, so the session survives closing the browser
+    res.cookie(COOKIE_NAME, token, {
+      ...this.cookieOptions(),
+      expires: expiresAt,
+    });
     return { userId, email };
   }
 

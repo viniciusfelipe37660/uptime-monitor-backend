@@ -20,6 +20,7 @@ export class StatusController {
           select: {
             id: true,
             name: true,
+            intervalSeconds: true,
             checks: {
               orderBy: { checkedAt: 'desc' },
               take: 90,

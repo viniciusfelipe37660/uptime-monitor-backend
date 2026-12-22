@@ -57,6 +57,7 @@ export class AuthService {
 
   private issueToken(sub: string, email: string) {
     const token = this.jwt.sign({ sub, email });
-    return { token, userId: sub, email };
+    const { exp } = this.jwt.decode<{ exp: number }>(token);
+    return { token, expiresAt: new Date(exp * 1000), userId: sub, email };
   }
 }
