@@ -37,7 +37,9 @@ describe('API (e2e)', () => {
     if (email) {
       await post('/auth/register', { email, password: 'senha-de-teste-123' }).expect(201);
     }
-    return { agent, post, remove };
+    const put = (path: string, body: object) =>
+      agent.put(path).set('X-CSRF-Token', csrf).send(body);
+    return { agent, post, put, remove };
   }
 
   it('keeps the session cookie for as long as the token lasts', async () => {
@@ -100,6 +102,47 @@ describe('API (e2e)', () => {
     const { body } = await request(app.getHttpServer()).get('/status/loja').expect(200);
     expect(body.monitors[0]).toMatchObject({ name: 'Site', intervalSeconds: 300, checks: [] });
     expect(JSON.stringify(body)).not.toMatch(/userId|email|example\.com/);
+  });
+
+  it('turns Discord alerts on and off without exposing the webhook', async () => {
+    const discord = vi.spyOn(globalThis, 'fetch');
+    const owner = await client('alertas@teste.com');
+    const stranger = await client('curioso@teste.com');
+    const { id } = (await owner.post('/projects', { name: 'Alertas', slug: 'alertas' })).body;
+    const path = `/projects/${id}/alerts`;
+    const discordWebhookUrl = 'https://discord.com/api/webhooks/123/token-secreto';
+    const saved = async () =>
+      (await prisma.project.findUniqueOrThrow({ where: { id } })).discordWebhookUrl;
+
+    // Not Discord, not the owner: nothing is sent
+    for (const url of ['https://evil.com/api/webhooks/1/a', 'https://discord.com.evil.com/api/webhooks/1/a', 'http://discord.com/api/webhooks/1/a']) {
+      await owner.put(path, { discordWebhookUrl: url }).expect(400);
+    }
+    await stranger.put(path, { discordWebhookUrl }).expect(404);
+    await stranger.remove(path).expect(404);
+    expect(discord).not.toHaveBeenCalled();
+
+    // Discord refuses the test message: not saved
+    discord.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await owner.put(path, { discordWebhookUrl }).expect(400);
+    expect(await saved()).toBeNull();
+
+    discord.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const enabled = await owner.put(path, { discordWebhookUrl }).expect(200);
+    expect(enabled.body.discordAlerts).toBe(true);
+    expect(await saved()).toBe(discordWebhookUrl);
+
+    const responses = [
+      enabled,
+      await owner.agent.get('/projects'),
+      await owner.agent.get(`/projects/${id}`),
+      await owner.agent.get('/status/alertas'),
+    ];
+    for (const { text } of responses) expect(text).not.toMatch(/token-secreto|discordWebhookUrl/);
+
+    expect((await owner.remove(path).expect(200)).body.discordAlerts).toBe(false);
+    expect(await saved()).toBeNull();
+    discord.mockRestore();
   });
 
   it('refuses to monitor an internal address', async () => {

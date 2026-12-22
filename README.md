@@ -33,7 +33,16 @@ npm run test:e2e   # API completa com um Postgres temporário, sem Docker
 - `projects/` — projetos do usuário + página pública `/status/:slug`
 - `monitors/` — CRUD de monitores HTTP, escopado por projeto/usuário
 - `checks/` — worker (`@nestjs/schedule`, cron a cada minuto) que executa as checagens e gerencia incidentes
+- `alerts/` — avisos no Discord quando um monitor cai e quando volta
 - `prisma/` — schema do banco (`User`, `Project`, `Monitor`, `Check`, `Incident`)
+
+## Alertas no Discord
+
+Cada projeto pode ter um webhook do Discord. O aviso sai uma vez quando o incidente abre e outra quando ele fecha, com o motivo e o tempo fora do ar.
+
+- **Queda confirmada**: a primeira falha é checada de novo após 5 segundos, para uma oscilação rápida não virar alarme falso
+- **Webhook tratado como segredo**: só é salvo depois de entregar uma mensagem de teste, e nunca aparece nas respostas da API nem nos logs
+- **Entrega**: até 3 tentativas quando o Discord limita ou está fora. Uma falha no aviso não atrapalha as checagens
 
 ## Segurança
 
@@ -61,6 +70,8 @@ npm run test:e2e   # API completa com um Postgres temporário, sem Docker
 | POST | `/projects` | JWT | Cria projeto |
 | GET | `/projects/:id` | JWT | Detalhe do projeto |
 | POST | `/projects/:projectId/monitors` | JWT | Cria monitor |
+| PUT | `/projects/:id/alerts` | JWT | Liga os alertas no Discord |
+| DELETE | `/projects/:id/alerts` | JWT | Desliga os alertas |
 | GET | `/monitors/:id/checks` | JWT | Histórico de checagens |
 | GET | `/monitors/:id/incidents` | JWT | Histórico de incidentes |
 | GET | `/status/:slug` | — | Página pública de status |

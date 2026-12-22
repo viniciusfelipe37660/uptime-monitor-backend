@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AlertsService } from '../alerts/alerts.service.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 
 const safeFetch = vi.fn();
@@ -20,13 +21,15 @@ const ok = { status: 200, location: null };
 function createDatabase(intervalSeconds = 60) {
   const monitor = {
     id: 'm1',
+    name: 'Loja',
+    project: { discordWebhookUrl: 'webhook' as string | null },
     url: 'https://example.com',
     intervalSeconds,
     isActive: true,
     lastCheckedAt: null as Date | null,
   };
   const checks: Array<{ isUp: boolean; error?: string }> = [];
-  const incidents: Array<{ id: number; resolvedAt: Date | null; cause?: string }> = [];
+  const incidents: Array<{ id: number; startedAt: Date; resolvedAt: Date | null; cause?: string }> = [];
   const prisma = {
     monitor: {
       findMany: async () => [{ ...monitor }],
@@ -36,13 +39,18 @@ function createDatabase(intervalSeconds = 60) {
     incident: {
       findFirst: async () => incidents.find((i) => !i.resolvedAt) ?? null,
       create: async ({ data }: any) =>
-        incidents.push({ id: incidents.length, resolvedAt: null, ...data }),
+        incidents.push({ id: incidents.length, startedAt: new Date(), resolvedAt: null, ...data }),
       update: async ({ where, data }: any) => Object.assign(incidents[where.id], data),
     },
     $transaction: (operations: Promise<unknown>[]) => Promise.all(operations),
   };
-  const service = new ChecksService(prisma as unknown as PrismaService);
-  return { service, monitor, checks, incidents };
+  const alerts = { sendDown: vi.fn(), sendRecovered: vi.fn() };
+  const service = new ChecksService(
+    prisma as unknown as PrismaService,
+    alerts as unknown as AlertsService,
+  );
+  service['recheckDelayMs'] = 0;
+  return { service, monitor, checks, incidents, alerts };
 }
 
 describe('ChecksService', () => {
@@ -105,6 +113,37 @@ describe('ChecksService', () => {
     expect(incidents[0].resolvedAt).not.toBeNull();
   });
 
+  it('alerts once when it goes down and once when it recovers', async () => {
+    const { service, alerts } = createDatabase();
+    for (const [minute, status] of [[0, 500], [1, 500], [2, 500], [3, 200], [4, 200]]) {
+      vi.setSystemTime(START + minute * MINUTE);
+      safeFetch.mockResolvedValue({ status, location: null });
+      await service.runDueChecks();
+    }
+    const target = { webhookUrl: 'webhook', monitorName: 'Loja', monitorUrl: 'https://example.com' };
+    expect(alerts.sendDown.mock.calls).toEqual([[target, 'HTTP 500']]);
+    expect(alerts.sendRecovered.mock.calls).toEqual([[target, 3 * MINUTE]]);
+  });
+
+  it('ignores a glitch that is gone on the second try', async () => {
+    const { service, alerts, checks, incidents } = createDatabase();
+    safeFetch.mockResolvedValueOnce({ status: 503, location: null });
+    await service.runDueChecks();
+    expect(safeFetch).toHaveBeenCalledTimes(2);
+    expect(checks).toMatchObject([{ isUp: true }]);
+    expect(incidents).toHaveLength(0);
+    expect(alerts.sendDown).not.toHaveBeenCalled();
+  });
+
+  it('still records the incident of a project without alerts', async () => {
+    const { service, monitor, alerts, incidents } = createDatabase();
+    monitor.project.discordWebhookUrl = null;
+    safeFetch.mockResolvedValue({ status: 500, location: null });
+    await service.runDueChecks();
+    expect(incidents).toHaveLength(1);
+    expect(alerts.sendDown).not.toHaveBeenCalled();
+  });
+
   it('records the real reason of a network failure', async () => {
     const { service, checks } = createDatabase();
     safeFetch.mockRejectedValue(
@@ -118,7 +157,7 @@ describe('ChecksService', () => {
     const { service, checks } = createDatabase();
     safeFetch.mockResolvedValue({ status: 302, location: 'http://interno/' });
     await service.runDueChecks();
-    expect(safeFetch).toHaveBeenCalledOnce();
+    expect(safeFetch).not.toHaveBeenCalledWith('http://interno/', expect.anything());
     expect(checks[0]).toMatchObject({ isUp: false, error: 'Blocked: private address' });
   });
 });

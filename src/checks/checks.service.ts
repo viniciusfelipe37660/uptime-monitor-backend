@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { AlertsService } from '../alerts/alerts.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { checkUrlIsSafe } from '../common/utils/url-safety.js';
 import { safeFetch } from '../common/utils/safe-fetch.js';
@@ -9,6 +10,13 @@ const MAX_REDIRECTS = 2;
 // The cron fires once a minute but never at the exact same millisecond. Without
 // this slack a 60s monitor is "59.9s old" on the next tick and skips it.
 const SCHEDULE_TOLERANCE_MS = 30_000;
+
+interface DueMonitor {
+  id: string;
+  name: string;
+  url: string;
+  project: { discordWebhookUrl: string | null };
+}
 
 interface CheckResult {
   isUp: boolean;
@@ -33,12 +41,19 @@ export class ChecksService {
   /** Monitors being checked right now, so a slow run never overlaps itself. */
   private readonly inFlight = new Set<string>();
 
-  constructor(private readonly prisma: PrismaService) {}
+  /** Wait before confirming a failure, so a brief glitch is not an outage. */
+  private recheckDelayMs = 5_000;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly alerts: AlertsService,
+  ) {}
 
   @Cron(CronExpression.EVERY_MINUTE)
   async runDueChecks() {
     const monitors = await this.prisma.monitor.findMany({
       where: { isActive: true },
+      include: { project: { select: { discordWebhookUrl: true } } },
     });
 
     const startedAt = new Date();
@@ -68,11 +83,16 @@ export class ChecksService {
 
   // startedAt is when the run began, not when the request finished: otherwise
   // the response time would push every following check later.
-  private async checkMonitor(
-    monitor: { id: string; url: string },
-    startedAt: Date,
-  ) {
-    const result = await this.performCheck(monitor.url);
+  private async checkMonitor(monitor: DueMonitor, startedAt: Date) {
+    const openIncident = await this.prisma.incident.findFirst({
+      where: { monitorId: monitor.id, resolvedAt: null },
+    });
+
+    let result = await this.performCheck(monitor.url);
+    if (!result.isUp && !openIncident) {
+      await new Promise((resolve) => setTimeout(resolve, this.recheckDelayMs));
+      result = await this.performCheck(monitor.url);
+    }
 
     await this.prisma.$transaction([
       this.prisma.monitor.update({
@@ -90,7 +110,12 @@ export class ChecksService {
       }),
     ]);
 
-    await this.reconcileIncident(monitor.id, result.isUp, result.error);
+    await this.reconcileIncident(
+      monitor,
+      openIncident,
+      result.isUp,
+      result.error,
+    );
   }
 
   private async performCheck(
@@ -137,27 +162,39 @@ export class ChecksService {
   }
 
   private async reconcileIncident(
-    monitorId: string,
+    monitor: DueMonitor,
+    openIncident: { id: string; startedAt: Date } | null,
     isUp: boolean,
     cause?: string,
   ) {
-    const openIncident = await this.prisma.incident.findFirst({
-      where: { monitorId, resolvedAt: null },
-    });
+    const webhookUrl = monitor.project.discordWebhookUrl;
+    const target = webhookUrl && {
+      webhookUrl,
+      monitorName: monitor.name,
+      monitorUrl: monitor.url,
+    };
 
     if (!isUp && !openIncident) {
       await this.prisma.incident.create({
-        data: { monitorId, cause },
+        data: { monitorId: monitor.id, cause },
       });
-      this.logger.warn(`Monitor ${monitorId} is DOWN: ${cause}`);
+      this.logger.warn(`Monitor ${monitor.id} is DOWN: ${cause}`);
+      if (target) await this.alerts.sendDown(target, cause);
     }
 
     if (isUp && openIncident) {
+      const resolvedAt = new Date();
       await this.prisma.incident.update({
         where: { id: openIncident.id },
-        data: { resolvedAt: new Date() },
+        data: { resolvedAt },
       });
-      this.logger.log(`Monitor ${monitorId} recovered`);
+      this.logger.log(`Monitor ${monitor.id} recovered`);
+      if (target) {
+        await this.alerts.sendRecovered(
+          target,
+          resolvedAt.getTime() - openIncident.startedAt.getTime(),
+        );
+      }
     }
   }
 }
