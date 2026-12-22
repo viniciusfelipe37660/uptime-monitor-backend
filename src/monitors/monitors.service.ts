@@ -35,7 +35,21 @@ export class MonitorsService {
 
   async findAllForProject(userId: string, projectId: string) {
     await this.projectsService.findOneForUser(userId, projectId);
-    return this.prisma.monitor.findMany({ where: { projectId } });
+    const monitors = await this.prisma.monitor.findMany({
+      where: { projectId },
+      orderBy: { createdAt: 'asc' },
+      include: {
+        checks: {
+          orderBy: { checkedAt: 'desc' },
+          take: 1,
+          select: { isUp: true, checkedAt: true },
+        },
+      },
+    });
+    return monitors.map(({ checks, ...monitor }) => ({
+      ...monitor,
+      lastCheck: checks[0] ?? null,
+    }));
   }
 
   async findOneForUser(userId: string, id: string) {

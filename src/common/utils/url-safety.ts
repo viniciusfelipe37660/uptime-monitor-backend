@@ -1,7 +1,33 @@
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
+
+const blockedRanges = new BlockList();
+for (const [network, prefix] of [
+  ['0.0.0.0', 8], // "this network"
+  ['10.0.0.0', 8], // private
+  ['100.64.0.0', 10], // carrier-grade NAT
+  ['127.0.0.0', 8], // loopback
+  ['169.254.0.0', 16], // link-local / cloud metadata
+  ['172.16.0.0', 12], // private
+  ['192.0.0.0', 24], // IETF protocol assignments
+  ['192.168.0.0', 16], // private
+  ['198.18.0.0', 15], // benchmarking
+  ['224.0.0.0', 3], // multicast + reserved
+] as const) {
+  blockedRanges.addSubnet(network, prefix, 'ipv4');
+}
+for (const [network, prefix] of [
+  ['::', 128], // unspecified
+  ['::1', 128], // loopback
+  ['64:ff9b::', 96], // NAT64 (can embed a private IPv4)
+  ['fc00::', 7], // unique local
+  ['fe80::', 10], // link-local
+  ['ff00::', 8], // multicast
+] as const) {
+  blockedRanges.addSubnet(network, prefix, 'ipv6');
+}
 
 /**
  * Blocks requests to loopback, private, link-local (incl. cloud metadata
@@ -9,31 +35,11 @@ const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
  * URLs are user-supplied and fetched server-side by the worker — without
  * this, the app is a trivial SSRF vector into internal infrastructure.
  */
-function isPrivateIp(ip: string): boolean {
+export function isPrivateIp(ip: string): boolean {
   const version = isIP(ip);
-  if (version === 4) {
-    const [a, b] = ip.split('.').map(Number);
-    if (a === 127) return true; // loopback
-    if (a === 10) return true; // private
-    if (a === 172 && b >= 16 && b <= 31) return true; // private
-    if (a === 192 && b === 168) return true; // private
-    if (a === 169 && b === 254) return true; // link-local / cloud metadata
-    if (a === 0) return true; // "this network"
-    if (a >= 224) return true; // multicast + reserved
-    return false;
-  }
-  if (version === 6) {
-    const normalized = ip.toLowerCase();
-    if (normalized === '::1') return true; // loopback
-    if (normalized.startsWith('fc') || normalized.startsWith('fd'))
-      return true; // unique local
-    if (normalized.startsWith('fe80')) return true; // link-local
-    if (normalized.startsWith('::ffff:')) {
-      return isPrivateIp(normalized.replace('::ffff:', ''));
-    }
-    return false;
-  }
-  return true; // unparseable -> treat as unsafe
+  if (version === 0) return true; // unparseable -> treat as unsafe
+  // BlockList also matches IPv4-mapped IPv6 (::ffff:127.0.0.1) against IPv4 rules
+  return blockedRanges.check(ip, version === 4 ? 'ipv4' : 'ipv6');
 }
 
 export interface UrlSafetyResult {
@@ -58,21 +64,22 @@ export async function checkUrlIsSafe(rawUrl: string): Promise<UrlSafetyResult> {
     return { safe: false, reason: 'URLs with credentials are not allowed' };
   }
 
-  const hostname = parsed.hostname;
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, ''); // [::1] -> ::1
   if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
     return { safe: false, reason: 'Localhost targets are not allowed' };
   }
 
   try {
-    const { address } = await lookup(hostname);
-    if (isPrivateIp(address)) {
+    const addresses = await lookup(hostname, { all: true });
+    const blocked = addresses.find((a) => isPrivateIp(a.address));
+    if (blocked) {
       return {
         safe: false,
         reason: 'Target resolves to a private or reserved IP address',
-        resolvedIp: address,
+        resolvedIp: blocked.address,
       };
     }
-    return { safe: true, resolvedIp: address };
+    return { safe: true, resolvedIp: addresses[0]?.address };
   } catch {
     return { safe: false, reason: 'Could not resolve hostname' };
   }

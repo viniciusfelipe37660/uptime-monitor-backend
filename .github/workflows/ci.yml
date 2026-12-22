@@ -2,9 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -22,6 +21,9 @@ jobs:
 
       - run: npm ci
 
+      - name: Generate Prisma client
+        run: npx prisma generate
+
       - name: Lint
         run: npm run lint
 
@@ -30,6 +32,9 @@ jobs:
 
       - name: Unit tests
         run: npm test
+
+      - name: End-to-end tests
+        run: npm run test:e2e
 
       - name: Audit dependencies
         run: npm audit --audit-level=high

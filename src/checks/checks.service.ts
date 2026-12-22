@@ -2,9 +2,13 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { checkUrlIsSafe } from '../common/utils/url-safety.js';
+import { safeFetch } from '../common/utils/safe-fetch.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 2;
+// The cron fires once a minute but never at the exact same millisecond. Without
+// this slack a 60s monitor is "59.9s old" on the next tick and skips it.
+const SCHEDULE_TOLERANCE_MS = 30_000;
 
 interface CheckResult {
   isUp: boolean;
@@ -13,9 +17,21 @@ interface CheckResult {
   error?: string;
 }
 
+/** fetch reports every network failure as "fetch failed"; the reason is in cause. */
+function describeError(err: unknown): string {
+  if (!(err instanceof Error)) return 'Unknown error';
+  if (err.name === 'AbortError') return 'Request timed out';
+  return err.cause instanceof Error && err.cause.message
+    ? err.cause.message
+    : err.message;
+}
+
 @Injectable()
 export class ChecksService {
   private readonly logger = new Logger(ChecksService.name);
+
+  /** Monitors being checked right now, so a slow run never overlaps itself. */
+  private readonly inFlight = new Set<string>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -25,22 +41,43 @@ export class ChecksService {
       where: { isActive: true },
     });
 
-    const now = Date.now();
+    const startedAt = new Date();
     const due = monitors.filter((m) => {
+      if (this.inFlight.has(m.id)) return false;
       if (!m.lastCheckedAt) return true;
-      return now - m.lastCheckedAt.getTime() >= m.intervalSeconds * 1000;
+      const elapsedMs = startedAt.getTime() - m.lastCheckedAt.getTime();
+      return elapsedMs >= m.intervalSeconds * 1000 - SCHEDULE_TOLERANCE_MS;
     });
 
-    await Promise.allSettled(due.map((monitor) => this.checkMonitor(monitor)));
+    const results = await Promise.allSettled(
+      due.map(async (monitor) => {
+        this.inFlight.add(monitor.id);
+        try {
+          await this.checkMonitor(monitor, startedAt);
+        } finally {
+          this.inFlight.delete(monitor.id);
+        }
+      }),
+    );
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        this.logger.error('Failed to record a check', result.reason);
+      }
+    }
   }
 
-  private async checkMonitor(monitor: { id: string; url: string }) {
+  // startedAt is when the run began, not when the request finished: otherwise
+  // the response time would push every following check later.
+  private async checkMonitor(
+    monitor: { id: string; url: string },
+    startedAt: Date,
+  ) {
     const result = await this.performCheck(monitor.url);
 
     await this.prisma.$transaction([
       this.prisma.monitor.update({
         where: { id: monitor.id },
-        data: { lastCheckedAt: new Date() },
+        data: { lastCheckedAt: startedAt },
       }),
       this.prisma.check.create({
         data: {
@@ -70,32 +107,29 @@ export class ChecksService {
     const start = Date.now();
 
     try {
-      const response = await fetch(url, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: { 'user-agent': 'uptime-monitor/1.0' },
-      });
+      const response = await safeFetch(url, controller.signal);
       const responseTimeMs = Date.now() - start;
 
       if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
+        const { location } = response;
         if (location && hop < MAX_REDIRECTS) {
           const nextUrl = new URL(location, url).toString();
           return this.performCheck(nextUrl, hop + 1);
         }
       }
 
+      const isUp = response.status >= 200 && response.status < 400;
       return {
-        isUp: response.status >= 200 && response.status < 400,
+        isUp,
         statusCode: response.status,
         responseTimeMs,
+        error: isUp ? undefined : `HTTP ${response.status}`,
       };
     } catch (err) {
       return {
         isUp: false,
         responseTimeMs: Date.now() - start,
-        error: err instanceof Error ? err.message : 'Unknown error',
+        error: describeError(err),
       };
     } finally {
       clearTimeout(timeout);

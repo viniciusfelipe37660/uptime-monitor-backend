@@ -2,11 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:dns/promises', () => ({
   lookup: vi.fn(async (hostname: string) => {
-    if (hostname === 'example.com') return { address: '93.184.216.34', family: 4 };
-    if (hostname === 'metadata.internal') return { address: '169.254.169.254', family: 4 };
+    if (hostname === 'example.com') return [{ address: '93.184.216.34', family: 4 }];
+    if (hostname === 'metadata.internal') return [{ address: '169.254.169.254', family: 4 }];
+    if (hostname === 'mixed.example')
+      return [
+        { address: '93.184.216.34', family: 4 },
+        { address: '10.0.0.5', family: 4 },
+      ];
     if (hostname === 'unresolvable.invalid') throw new Error('ENOTFOUND');
     // IP literals resolve to themselves, matching real dns.lookup behavior
-    return { address: hostname, family: 4 };
+    return [{ address: hostname, family: hostname.includes(':') ? 6 : 4 }];
   }),
 }));
 
@@ -43,6 +48,20 @@ describe('checkUrlIsSafe', () => {
       const result = await checkUrlIsSafe(url);
       expect(result.safe).toBe(false);
     }
+  });
+
+  it('rejects private IPv6 literals, including IPv4-mapped ones', async () => {
+    for (const url of ['http://[::1]', 'http://[fd00::1]', 'http://[::ffff:127.0.0.1]']) {
+      expect((await checkUrlIsSafe(url)).safe).toBe(false);
+    }
+  });
+
+  it('allows a public IPv6 literal', async () => {
+    expect((await checkUrlIsSafe('http://[2606:4700::1111]')).safe).toBe(true);
+  });
+
+  it('rejects a hostname when any of its addresses is private', async () => {
+    expect((await checkUrlIsSafe('http://mixed.example')).safe).toBe(false);
   });
 
   it('rejects URLs with embedded credentials', async () => {
