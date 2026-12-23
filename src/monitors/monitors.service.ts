@@ -55,7 +55,6 @@ export class MonitorsService {
   async findOneForUser(userId: string, id: string) {
     const monitor = await this.prisma.monitor.findFirst({
       where: { id, project: { userId } },
-      include: { project: true },
     });
     if (!monitor) {
       throw new NotFoundException('Monitor not found');
