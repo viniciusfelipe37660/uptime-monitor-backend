@@ -80,6 +80,24 @@ describe('API (e2e)', () => {
     await owner.agent.get(`/monitors/${monitor.id}`).expect(200);
   });
 
+  it('deletes a monitor together with its history', async () => {
+    const owner = await client('apagar@teste.com');
+    const { id: projectId } = (await owner.post('/projects', { name: 'Apagar', slug: 'apagar' })).body;
+    const { id } = await prisma.monitor.create({
+      data: {
+        projectId,
+        name: 'Site',
+        url: 'https://example.com',
+        checks: { create: { isUp: false } },
+        incidents: { create: { cause: 'HTTP 404' } },
+      },
+    });
+    await owner.remove(`/monitors/${id}`).expect(200);
+    await owner.agent.get(`/monitors/${id}`).expect(404);
+    expect(await prisma.check.count({ where: { monitorId: id } })).toBe(0);
+    expect(await prisma.incident.count({ where: { monitorId: id } })).toBe(0);
+  });
+
   it('reports the latest check of each monitor', async () => {
     const owner = await client('checks@teste.com');
     const project = (await owner.post('/projects', { name: 'API', slug: 'api' })).body;
@@ -132,8 +150,13 @@ describe('API (e2e)', () => {
     expect(enabled.body.discordAlerts).toBe(true);
     expect(await saved()).toBe(discordWebhookUrl);
 
+    const monitor = await prisma.monitor.create({
+      data: { projectId: id, name: 'Site', url: 'https://example.com' },
+    });
     const responses = [
       enabled,
+      await owner.agent.get(`/monitors/${monitor.id}`).expect(200),
+      await owner.agent.get(`/projects/${id}/monitors`).expect(200),
       await owner.agent.get('/projects'),
       await owner.agent.get(`/projects/${id}`),
       await owner.agent.get('/status/alertas'),
